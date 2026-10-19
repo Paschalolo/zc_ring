@@ -43,37 +43,39 @@ enum class ZC_TYPE {
 	PROD , CONSU,
 };
 
-/* Mask states for local_data  
- * It wil tell if teh producer or consumer is in a ready , empty or full state locally not globally  
- * */
-enum class local_state_mask : std::uint8_t {
-	EMPTY = 0x00 , 
-	FULL = 0x01, 
-	READY  =0x02,
+/* To check if leader or not */
+enum class CONS_LDR: std::uint8_t {
+	IS_LEADER = 0x80 ,
+	NOT_LEADER = 0x00, 
 };
-
-enum class spsc_state : std::uint8_t {
-	NO_WORK_STEAL, WORK_STEAL
-};
-
-
 /* struct definitions */
 struct __attribute__((aligned(64))) local_prod_data_t{
-	void* m_remote_addr_ ;
-	void* m_addr_ ; /* This contains 16 bits of local_write_left and conatins the addr to the pointer to the interal queue*/ 
+	void* m_addr_ ; 
 	std::uint32_t m_local_curr_write_;
 	std::uint32_t m_local_write_left_;
-	std::uint16_t m_local_id_and_work_mode_ ;/* contains localid and the work mode */
-	std::uint8_t m_mask ;/* mask contains bit 0-2 state if mask is emtpty , full , ready*/
+	std::uint16_t m_local_id_;/* contains localid and the work mode */
 }; 
-struct __attribute__(( aligned(64))) local_cons_data_t{
-	void* ma_remote_addr_ ; /* contians the mask of the work steal mode and the remote address*/
-	void* m_addr_ ; /* This contains 16 bits of local_read_left and conatins the addr to the pointer to the interal queue*/ 
+
+struct __attribute__((aligned(128))) local_cons_data_addr_sz {
+	char m_data[128];
+};
+
+struct __attribute__((aligned(64))) local_leader_cons_data_t{
+	void* m_addr_ ; 
+	void* m_remote_addr_and_if_leader_; /* This contains the TicketReferal Address of your leader group and if caller is a leader */
 	std::uint32_t m_local_curr_read_;
 	std::uint32_t m_local_read_left_;
-	std::uint16_t m_local_id_and_work_mode_ ;/* contains localid and the work mode */
-	std::uint8_t m_mask ; /* mask contains bit 0-2 state if mask is emtpty , full , ready*/ 
+	std::uint16_t m_local_id_ ;/* contains localid and the work mode */
+	std::uint16_t m_leader_check_cntdwn_;
 };
+struct __attribute__(( aligned(64))) local_cons_data_t{
+	void* m_addr_ ; 
+	void* m_remote_addr_and_if_leader_; /* This contains the TicketReferal Address and if the caller is a leader */
+	std::uint32_t m_local_curr_read_;
+	std::uint32_t m_local_read_left_;
+	std::uint16_t m_local_id_ ;/* contains localid and the work mode */
+};
+
 
 
 static_assert(sizeof(local_cons_data_t) == 64, "Sizeof local_cons_data_t is not 64" );
@@ -83,7 +85,7 @@ static_assert(sizeof(local_prod_data_t) == 64, "Sizeof local_prod_data_t is not 
 struct  spsc_queue{
 
 	/* PRODUCER*/ 
-	alignas(std::hardware_destructive_interference_size * 2 )std::atomic<std::uint64_t> head_producer ; 
+	alignas(std::hardware_destructive_interference_size * 2 )std::atomic<std::uint64_t> head_producer{0} ; 
 
 
 	/* CONSUMER */
@@ -95,12 +97,7 @@ struct  spsc_queue{
 	 * This is what is displayed to work stealers to take from to read 
 	 * This will be hit by cnosumers who work steal at synchronization 
 	 * */
-	alignas(std::hardware_destructive_interference_size* 2 )std::atomic<std::uint64_t> tail_consumer ;
-	std::atomic<std::uint8_t> m_mask_w ;/* contains mask to show if the current stuff is being stole from */
-	/* this represents the local state of the consumer where its actual buffer has been read and can be reclaimined for writing 
-	 * This is what is deisplayed locally to my lcoal count to know how much i have actually read and is freable to use for writing . Hence this will be hit by producers on synchronization time 
-	 * */
-	alignas(std::hardware_destructive_interference_size * 2 ) std::atomic<std::uint64_t> tail_consumer_actual;
+	alignas(std::hardware_destructive_interference_size* 2 )std::atomic<std::uint64_t> tail_consumer{0} ;
 	
 
 	
@@ -112,6 +109,24 @@ struct  spsc_queue{
 };
 
 
+// alignment up function 
+template <size_t ALIGNMENT>
+consteval size_t rounded_alignement(size_t value){
+	if((value & (ALIGNMENT-1))   == 0){
+		return value ; 	
+	}else {
+		return (value + ALIGNMENT)  & ~(ALIGNMENT -1);
+	}
+}
+
+template <size_t ALIGNMENT>
+constexpr size_t rounded_alignement_dyn(size_t value){
+	if((value & (ALIGNMENT-1))   == 0){
+		return value ; 	
+	}else {
+		return (value + ALIGNMENT)  & ~(ALIGNMENT -1);
+	}
+}
 /* CONCEPTS */
 
 /* is a multiple of 8*/
@@ -122,25 +137,28 @@ template <size_t S>
 concept is_properly_aligned = ((S % 2) == 0 )  && ((S% 4) == 0 ) && (S % 8 ==  0) ;
 
 /* ZC_RING 
- * This Ring must be passed objects that are trivillay destructible passing in complect objects that handles say allocation etc or others will kill throughput by causing a non vectorizable loop to iterate thorough functions before they are used 
+ * This Ring must be passed objects that are trivillay destructible passing in complex objects that handles say allocation etc or others will kill throughput by causing a non vectorizable loop to iterate thorough functions before they are used 
  * Hence if non trivial objects are used make sure you destroy the induvidual values before it is popped 
  * The queue will not be responsible for this for latency reasons 
- * i.e could handle it in destroctor or opp using trivially Z_construcbkel and non tribvally constexpr on it 
+ * i.e could handle it in destroctor  or the loop used to process your pop_bulk() 
  * */
 template <typename T , size_t P /*PRODUCER*/, size_t C /* CONSUMER*/ , size_t SZ /*SIZE OF BUFFER */ ,
 	  size_t BI = 8 /* batch increment i.e BATCH_SIZE * BI is how much a producer will produce or consume */ ,
 	  size_t BS = 64 /*BATCH_SIZE*/,
-	  size_t CS = 64 /* Cache line size*/ >
+	  size_t CS = 64 /* Cache line size*/,
+	  size_t CPN = 32 /* amount of croes on a numa node*/
+	  >
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
 struct zc_ring{
 	public : 
-
+		constexpr static  size_t LEADER_COUNT {rounded_alignement<CPN>(C) / CPN};
 		zc_ring()  ;
 		~zc_ring();
 	/* Methods */ 
 		/* personalized setup for each queue */
 
-		template <ZC_TYPE A , typename zc_tstruct>/* Registers if this is a producer or consumer\
+		template <ZC_TYPE A , typename zc_tstruct>/* Registers if this is a producer or consumer
+							     It aslo regosters then consumer leader
 		It also returns the id in order to be able to find the space or -1 if error  
 		*/
 		int init_queue(zc_tstruct* data);
@@ -187,6 +205,7 @@ struct zc_ring{
 		spsc_queue m_queue_[P];
 		
 		alignas(std::hardware_destructive_interference_size* 2 ) void* m_addrs_[P];
+		void* m_remote_leader_addr_[LEADER_COUNT] ; 
 		std::uint64_t m_prod_size_; /* this stores it in the count of how many batch sizes it has */
 	
 
@@ -211,20 +230,25 @@ std::uint16_t generate_thread_id_prod(){
 	return value ;
 }
 
-template <size_t P  >
-std::uint16_t generate_thread_id_cons(){
+template <size_t  P , size_t CPN>
+std::pair<std::uint16_t , std::uint16_t> generate_thread_id_cons(){
 	static std::atomic<std::uint16_t> _th_id2{0};
+	static std::atomic<std::uint16_t> set{0};
 	auto value = _th_id2.load(std::memory_order_acquire);
+	if((set.load(std::memory_order_acquire) & (CPN -1)) == 0 ){
+		set.fetch_add(1, std::memory_order_release);
+	}
 	if(static_cast<size_t>(value) >= P ){
 		_th_id2.store(0 ,std::memory_order_release);
-		return 0;
+		return {set.load(std::memory_order_acquire), 0 };
 	}
 	_th_id2.fetch_add(1 ,std::memory_order_release );
-	return value ; 
+	return {set.load(std::memory_order_acquire),value} ;
+
 }
 
 __attribute__((noinline , cold))void tear_down(){
-	std::fprintf(stderr , "Failed to insitialize quuee\n");
+	std::fprintf(stderr , "Failed to insitialize queue\n");
 	exit(1);
 }
 
@@ -232,6 +256,13 @@ static inline __attribute__((always_inline))void* extract_addr_from_addr(void* a
 	return reinterpret_cast<void*>(reinterpret_cast<std::uint64_t>(addr) & MASK_48bits) ;  
 }
 
+static inline __attribute__((always_inline)) std::uint8_t extract_if_leader(void* addr) {
+	return static_cast<uint8_t>(reinterpret_cast<std::uint64_t>(addr) >> 56ULL) & 0x80 ;
+}
+
+static inline __attribute__((always_inline)) void* designate_leadarship(void* addr ){
+	return reinterpret_cast<void*>(reinterpret_cast<std::uint64_t>(addr) | 0x8000000000000000ULL);
+}
 static inline __attribute__((always_inline)) void* insert_addr_to_addr(void* current_adr  , void* new_adr ) {
 	return reinterpret_cast<void*>((reinterpret_cast<std::uint64_t>(current_adr) & MASK_FR16bits) | (reinterpret_cast<std::uint64_t>(new_adr) & MASK_48bits));
 }
@@ -268,13 +299,13 @@ static inline __attribute__((always_inline)) std::uint16_t insert_local_id(std::
 
 
 
-template <typename T, size_t P, size_t C, size_t SZ , size_t BI  , size_t BS , size_t CS >  
+template <typename T, size_t P, size_t C, size_t SZ , size_t BI  , size_t BS , size_t CS , size_t CPN>  
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
-zc_ring<T, P, C , SZ ,  BI , BS , CS >::zc_ring(){
+zc_ring<T, P, C , SZ ,  BI , BS , CS  , CPN>::zc_ring(){
 	/* Regualr allocation for arays in which producer are less than a page size */
 	if constexpr ((SZ/P) <= (1024ULL * 4)) {
 		constexpr size_t prod_count = ((SZ/P) + 64ULL)  & ~MASK_63 ;
-		m_prod_size_ = prod_count / 64ULL ;
+		m_prod_size_ = prod_count / BS ;
 		for(auto i{0uz} ; i < P ; i++){
 			auto ptr = aligned_alloc(64, prod_count);
 			if(ptr == nullptr) {
@@ -285,7 +316,7 @@ zc_ring<T, P, C , SZ ,  BI , BS , CS >::zc_ring(){
 		
 	}else if constexpr((SZ/P) <= (4096ULL * 100))/*for allocation in which producer is less than 400KB*/ {
 		constexpr size_t prod_count = ((SZ/P) + 4096ULL)  & ~MASK_4095 ;
-		m_prod_size_ = prod_count/64ULL;
+		m_prod_size_ = prod_count/BS ;
 		for(auto i{0uz} ; i < P ; i++){
 			void* ptr = mmap(nullptr , prod_count ,PROT_READ | PROT_WRITE , MAP_PRIVATE |MAP_ANONYMOUS , -1 , 0 ); 
 			if(ptr == MAP_FAILED) {tear_down();}
@@ -296,7 +327,7 @@ zc_ring<T, P, C , SZ ,  BI , BS , CS >::zc_ring(){
 	}else if constexpr((SZ/P) < (500ULL * 1024ULL * 1024ULL) /* 500MB < page sizes are 2MB here */ ){
 		
 		constexpr size_t prod_count = ((SZ/P) + (2 * 1024 * 1024))  & ~MASK_2MB ;
-		m_prod_size_ = prod_count / 64ULL ;
+		m_prod_size_ = prod_count / BS ;
 		for(auto i{0uz} ; i < P ; i++){
 			void* ptr = mmap(nullptr , prod_count ,PROT_READ | PROT_WRITE , MAP_HUGETLB  | MAP_HUGE_2MB | MAP_PRIVATE |MAP_ANONYMOUS , -1 , 0 ); 
 			if(ptr == MAP_FAILED) {tear_down();}
@@ -306,28 +337,42 @@ zc_ring<T, P, C , SZ ,  BI , BS , CS >::zc_ring(){
 	}else if constexpr((SZ/P) >= (500ULL * 1024ULL * 1024ULL))/* 500MB or more page sizes are 1gb here */{
 
 		constexpr size_t prod_count = ((SZ/P) + (1ULL * 1024ULL * 1024ULL * 1024ULL))  & ~MASK_1GB ;
-		m_prod_size_ = prod_count / 64ULL ;
+		m_prod_size_ = prod_count / BS ;
 		for(auto i{0uz} ; i < P ; i++){
 			void* ptr = mmap(nullptr , prod_count ,PROT_READ | PROT_WRITE , MAP_HUGETLB | MAP_HUGE_1GB| MAP_PRIVATE |MAP_ANONYMOUS , -1 , 0 ); 
 			if(ptr == MAP_FAILED) {tear_down();}
 			m_addrs_[i] = ptr ;
 		}
 	}
+
+	// Creation of space for the ticket reservation in Consumer leaders 
+	for(auto i{0uz} ; i < LEADER_COUNT ; i++){
+		void* tmp_addr = aligned_alloc(128, (128ULL * P));
+		if(tmp_addr == nullptr) {
+			tear_down();
+		}
+		m_remote_leader_addr_[i] = tmp_addr;
+	}
+
 }
 
-template <typename T, size_t P, size_t C, size_t SZ , size_t BI ,  size_t BS , size_t CS >                                               
+template <typename T, size_t P, size_t C, size_t SZ , size_t BI ,  size_t BS , size_t CS , size_t CPN>                                               
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
-zc_ring<T, P , C ,SZ , BI ,  BS , CS >::~zc_ring(){
+zc_ring<T, P , C ,SZ , BI ,  BS , CS , CPN>::~zc_ring(){
 	// for now in shutdown 	to shutdown 
 	for(auto i {0uz} ; i < P ; i++){
 		munmap(m_addrs_[i], m_prod_size_);
 	}
+
+	for(auto i{0uz} ; i < LEADER_COUNT ; i++){
+		free(m_remote_leader_addr_[i]);
+	}
 }
 
 
-template <typename T, size_t P, size_t C, size_t SZ , size_t BI  , size_t BS , size_t CS >  
+template <typename T, size_t P, size_t C, size_t SZ , size_t BI  , size_t BS , size_t CS , size_t CPN>  
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
-int zc_ring<T, P, C , SZ ,  BI , BS , CS >::work_steal(local_cons_data_t* local_consumer) noexcept {
+int zc_ring<T, P, C , SZ ,  BI , BS , CS , CPN >::work_steal(local_cons_data_t* local_consumer) noexcept {
 	if(!local_consumer) return -1;
 	auto id = extract_local_id(local_consumer->m_local_id_and_work_mode_);
 	for(auto i{0uz} ; i < P ; i++){
@@ -385,27 +430,33 @@ fin :
 }
 
 
-template <typename T, size_t P, size_t C, size_t SZ ,size_t BI ,  size_t BS , size_t CS> 
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI ,  size_t BS , size_t CS , size_t CPN> 
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
 template <ZC_TYPE A , typename zc_tstruct> 
-int zc_ring<T, P , C ,SZ ,  BI , BS , CS>::init_queue(zc_tstruct* data){
+int zc_ring<T, P , C ,SZ ,  BI , BS , CS , CPN>::init_queue(zc_tstruct* data){
 	if(!data){
 		return -1; /* EROOR */
 	}
 	if constexpr ((A == ZC_TYPE::PROD) && std::is_same_v<zc_tstruct ,local_prod_data_t > ) {
 		auto id = generate_thread_id_prod();
-		m_queue_[id].head_producer.store( 0 , std::memory_order_release);
 	 	auto ptr = m_addrs_[id];
-		new (data) local_prod_data_t{nullptr,insert_size_to_addr(ptr,0) ,0 ,0 , insert_workmode(id,0) , 0 };
+		new (data) local_prod_data_t{ptr ,0,0 , id};
 		return id; 
 	
 	}else if constexpr ((A == ZC_TYPE::CONSU) && std::is_same_v<zc_tstruct , local_cons_data_t>) {
-		auto id = generate_thread_id_prod();
-		m_queue_[id].tail_consumer.store(0, std::memory_order_release);
-		m_queue_[id].tail_consumer_actual.store(0, std::memory_order_release);
+		auto [section, id] = generate_thread_id_cons<P , CPN>(); 
 	 	auto ptr = m_addrs_[id];
-		new (data) local_cons_data_t{0 ,insert_size_to_addr(ptr,0) , 0 ,0 , insert_workmode(id,0) , 0 };
-		return id ;
+		size_t pos ; 
+		if(!(id & static_cast<std::uint16_t>(CPN -1))){ /* if it is a multiple then they are leaders */
+			if(id == 0 ){pos = 0 ; }else{pos = static_cast<size_t>(id) / CPN ;}
+			auto ticker_buffer = m_remote_leader_addr_[pos]; 
+			ticker_buffer = designate_leadarship(ticker_buffer); 
+			new (data) local_leader_cons_data_t{ptr , ticker_buffer, 0 , 0 , id , 0}; 
+		}else {
+			auto ticker_buffer = m_remote_leader_addr_[section]; 
+			new (data) local_cons_data_t{ptr , ticker_buffer , 0 ,0 , id };
+			return id ;
+	}
 	}else {
 		static_assert(false, "This type doesnot exit " );
 	}
