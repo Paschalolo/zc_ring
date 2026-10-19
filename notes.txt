@@ -1,5 +1,17 @@
 
-
+Rough sketch of technical details 
 Technincsal details 
 
-cost of design must have eqaul producers and consumers unless leads to unevn and undersaturation in some 
+
+Design of the MPMC Queue 
+
+Its is a design of SPSC queue using workstealing for consumers to access a producer . 
+We use a leader election strategy to choose whihc consumer will stealfrom a producer and the rest consumer have a ticket sytem in which they are deligated stuff to steal from that leader consumer 
+
+Queue Design 
+==================================================
+   || CON ||     ||    ||     || PROD ||     ||    ||
+==================================================
+
+Each producer has a dedicated queue 
+
