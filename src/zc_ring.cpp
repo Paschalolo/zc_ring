@@ -35,9 +35,17 @@ constexpr size_t MASK_4095 {4096ULL - 1ULL};
 constexpr size_t MASK_2MB {(2ULL * 1024ULL * 1024ULL) - 1ULL};
 constexpr size_t MASK_1GB {(1ULL * 1024ULL * 1024ULL * 1024ULL) - 1ULL};
 constexpr size_t MASK_48bits {0xFFFFFFFFFFFFULL};
+constexpr size_t MASK_32bits {0xFFFFFFFFULL};
+constexpr size_t MASK_56bits {0xFFFFFFFFFFFFFFULL};
 constexpr size_t MASK_FR16bits {0xFFFF000000000000ULL};
 constexpr std::uint16_t MASK_LOCAL_ID {0xFF};
 constexpr std::uint16_t MASK_WORKMODE {0xFF00};
+
+
+/* ERROR HANDLING LIBARIES */
+
+constexpr int ZC_ERR_FULL/* This error shows that the queue is full */ {-3};
+constexpr int ZC_ERR_EMPTY/* This error shows that the queue is full */ {-4};
 /* Enum Definitions */ 
 enum class ZC_TYPE {
 	PROD , CONSU,
@@ -47,6 +55,12 @@ enum class ZC_TYPE {
 enum class CONS_LDR: std::uint8_t {
 	IS_LEADER = 0x80 ,
 	NOT_LEADER = 0x00, 
+};
+
+enum class WRK_STL_MODE : std::uint8_t{
+	
+	 NO_WORK= 0x00 , 
+	 WORK_AVAILABLE = 0x01 ,
 };
 /* struct definitions */
 struct __attribute__((aligned(64))) local_prod_data_t{
@@ -80,13 +94,14 @@ struct __attribute__(( aligned(64))) local_cons_data_t{
 
 static_assert(sizeof(local_cons_data_t) == 64, "Sizeof local_cons_data_t is not 64" );
 static_assert(sizeof(local_prod_data_t) == 64, "Sizeof local_prod_data_t is not 64" );
+static_assert(sizeof(local_leader_cons_data_t) <= 128, "Sizeof local_leader_cons_data_t is greater than 128" );
 
 
 struct  spsc_queue{
 
 	/* PRODUCER*/ 
 	alignas(std::hardware_destructive_interference_size * 2 )std::atomic<std::uint64_t> head_producer{0} ; 
-
+	
 
 	/* CONSUMER */
 	/* NOTE : We seperate both data because we want to lower contention and latency at synchronization intervals and also reduce cohenrency presure on memoery*/
@@ -146,7 +161,7 @@ template <typename T , size_t P /*PRODUCER*/, size_t C /* CONSUMER*/ , size_t SZ
 	  size_t BI = 8 /* batch increment i.e BATCH_SIZE * BI is how much a producer will produce or consume */ ,
 	  size_t BS = 64 /*BATCH_SIZE*/,
 	  size_t CS = 64 /* Cache line size*/,
-	  size_t CPN = 32 /* amount of croes on a numa node*/
+	  size_t CPN = 8 /* amount of croes on a numa node*/
 	  >
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
 struct zc_ring{
@@ -212,6 +227,7 @@ struct zc_ring{
 		/* For consumers to take work from others */
 		int work_steal(local_cons_data_t* lcaol_data ) noexcept;
 
+		int get_free_space_global(local_prod_data_t* local_data);	
 };
 
 template <typename T >
@@ -221,6 +237,17 @@ struct alignas(64) Payload{
 	alignas(alignof(T)) T m_data;
 	
 };
+
+
+struct __attribute__((aligned(128)))ReserveTicket{
+	void* m_addr_; /* Address of work stealing from a producer queue */
+	std::uint32_t m_section_;
+	std::atomic<std::uint8_t> m_mask_; /* mask contains if NO_WORK , WORK_AVAILABLE , FINSHED_STEALING*/
+};
+
+static_assert(sizeof(ReserveTicket) == 128,"Sizeof Reserver Ticket is not 128" );
+
+
 // FUNCTIONS AND HELPERS
 //================================================================================================ //
 std::uint16_t generate_thread_id_prod(){
@@ -252,9 +279,6 @@ __attribute__((noinline , cold))void tear_down(){
 	exit(1);
 }
 
-static inline __attribute__((always_inline))void* extract_addr_from_addr(void* addr ){
-	return reinterpret_cast<void*>(reinterpret_cast<std::uint64_t>(addr) & MASK_48bits) ;  
-}
 
 static inline __attribute__((always_inline)) std::uint8_t extract_if_leader(void* addr) {
 	return static_cast<uint8_t>(reinterpret_cast<std::uint64_t>(addr) >> 56ULL) & 0x80 ;
@@ -263,37 +287,26 @@ static inline __attribute__((always_inline)) std::uint8_t extract_if_leader(void
 static inline __attribute__((always_inline)) void* designate_leadarship(void* addr ){
 	return reinterpret_cast<void*>(reinterpret_cast<std::uint64_t>(addr) | 0x8000000000000000ULL);
 }
-static inline __attribute__((always_inline)) void* insert_addr_to_addr(void* current_adr  , void* new_adr ) {
-	return reinterpret_cast<void*>((reinterpret_cast<std::uint64_t>(current_adr) & MASK_FR16bits) | (reinterpret_cast<std::uint64_t>(new_adr) & MASK_48bits));
+
+static inline __attribute__((always_inline)) std::uint64_t extract_position(std::uint64_t pos){
+	return pos & MASK_48bits ; 	
 }
 
-static inline __attribute__((always_inline)) std::uint16_t extract_localno_from_addr(void* addr ){
-	
-	return static_cast<std::uint16_t>((reinterpret_cast<std::uint64_t>(addr) & MASK_FR16bits) >> 48ULL) ;  
+static inline __attribute__((always_inline)) std::uint64_t insert_position(std::uint64_t val, std::uint64_t pos){
+	return (val & ~MASK_48bits) | (pos & MASK_48bits) ; 	
 }
-
- static inline __attribute__((always_inline)) void* insert_size_to_addr(void* addr , std::uint16_t sz ) {
-	 return reinterpret_cast<void*>((reinterpret_cast<std::uint64_t>(addr) & MASK_48bits ) | (static_cast<std::uint64_t>(sz) << 48ULL ) ) ;
+static inline __attribute__((always_inline)) std::uint64_t insert_xor_lane(std::uint64_t val , std::uint8_t mask ){
+	return  (val & MASK_56bits) | (static_cast<std::uint64_t>(mask) << 56ULL);	
 }
-
-static inline __attribute__((always_inline)) std::uint16_t extract_local_id(std::uint16_t value ){
-	return value & MASK_LOCAL_ID ;
-}
-
-static inline __attribute__((always_inline)) std::uint8_t extract_workmode(std::uint16_t value ){
-	 return static_cast<std::uint8_t>((value & MASK_WORKMODE) >> 8 ) ;
-}
-
-static inline __attribute__((always_inline)) std::uint16_t insert_local_id(std::uint16_t value , std::uint16_t localid){
-	return (value & MASK_WORKMODE) | (localid & MASK_LOCAL_ID) ;
-}
-
- static inline __attribute__((always_inline))  std::uint16_t insert_workmode(std::uint16_t value , std::uint8_t workmode){
-	return (value & MASK_LOCAL_ID)  | static_cast<std::uint16_t>((static_cast<std::uint32_t>(workmode) << 8U));
+/* This sets whether producer or consumer are in the same lane*/
+static inline __attribute__((always_inline)) std::uint8_t set_xor_lane(std::uint8_t pos){
+	return pos ^ 0x80;
 } 
 
 
-
+static inline __attribute__((always_inline)) std::uint8_t extarct_xor_lane(std::uint64_t pos){
+	return static_cast<std::uint8_t>((pos & 0x8000000000000000ULL) >> 63ULL);
+} 
 //--------------------------------------------------------
 
 
@@ -347,7 +360,8 @@ zc_ring<T, P, C , SZ ,  BI , BS , CS  , CPN>::zc_ring(){
 
 	// Creation of space for the ticket reservation in Consumer leaders 
 	for(auto i{0uz} ; i < LEADER_COUNT ; i++){
-		void* tmp_addr = aligned_alloc(128, (128ULL * P));
+
+		void* tmp_addr = aligned_alloc(128, (128ULL * CPN));
 		if(tmp_addr == nullptr) {
 			tear_down();
 		}
@@ -374,58 +388,6 @@ template <typename T, size_t P, size_t C, size_t SZ , size_t BI  , size_t BS , s
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
 int zc_ring<T, P, C , SZ ,  BI , BS , CS , CPN >::work_steal(local_cons_data_t* local_consumer) noexcept {
 	if(!local_consumer) return -1;
-	auto id = extract_local_id(local_consumer->m_local_id_and_work_mode_);
-	for(auto i{0uz} ; i < P ; i++){
-		if(static_cast<std::uint64_t>(id) != i){
-			auto state = m_queue_[i].m_mask_w.load(std::memory_order_acquire);
-
-			
-			if (state == std::to_underlying(spsc_state::WORK_STEAL)) {goto fin ;}
-			auto h_prod = m_queue_[i].head_producer.load(std::memory_order_acquire);	
-			auto t_cons =m_queue_[i].tail_consumer.load(std::memory_order_acquire);
-
-			// check empty
-			if(h_prod == t_cons){
-				sched_yield() ; 
-				continue ;
-			}
-			auto real_cons_no = t_cons & (BI-1);
-			auto inc =  (real_cons_no + BI )  < m_prod_size_;
-			size_t count ;
-			if(inc)/* Hence we steal to the end */ {
-				bool t = __builtin_uaddl_overflow(t_cons ,(m_prod_size_ -real_cons_no) , &count );
-				if(h_prod < count   || (t && count > h_prod)){
-					count = h_prod;
-				}	
-				bool success =atomic_compare_exchange_strong_explicit(&(m_queue_[i].tail_consumer) , 
-						&t_cons , count ,std::memory_order_release , std::memory_order_relaxed );
-				if(!success){
-					count = 0;	
-				}
-				//  here we put in the value if succeded	
-			}else /* we steal normal */{
-				bool t = __builtin_uaddl_overflow(t_cons , BI , &count );
-				if((h_prod < count)  || (t && count > h_prod)) {
-					count = h_prod ;
-				}
-
-				bool success = atomic_compare_exchange_strong_explicit(&(m_queue_[i].tail_consumer), 
-						&t_cons , count , std::memory_order_release , std::memory_order_relaxed);
-				if(!success) {count = 0 ;}
-
-			}
-
-			if(count !=0 ){
-				local_consumer->ma_remote_addr_ = m_addrs_[i];
-				local_consumer->m_local_id_and_work_mode_ = insert_workmode(local_consumer->m_local_id_and_work_mode_, 0x01);
-				local_consumer->m_local_curr_read_ = count ; 
-				local_consumer->m_local_read_left_ = count ;
-				return count ;}
-			sched_yield();
-		}
-		
-		}
-fin : 
 	return 0; /* Meaning error for no free lunch to steal */
 }
 
@@ -446,12 +408,14 @@ int zc_ring<T, P , C ,SZ ,  BI , BS , CS , CPN>::init_queue(zc_tstruct* data){
 	}else if constexpr ((A == ZC_TYPE::CONSU) && std::is_same_v<zc_tstruct , local_cons_data_t>) {
 		auto [section, id] = generate_thread_id_cons<P , CPN>(); 
 	 	auto ptr = m_addrs_[id];
-		size_t pos ; 
 		if(!(id & static_cast<std::uint16_t>(CPN -1))){ /* if it is a multiple then they are leaders */
-			if(id == 0 ){pos = 0 ; }else{pos = static_cast<size_t>(id) / CPN ;}
-			auto ticker_buffer = m_remote_leader_addr_[pos]; 
+			auto ticker_buffer = m_remote_leader_addr_[section]; 
 			ticker_buffer = designate_leadarship(ticker_buffer); 
-			new (data) local_leader_cons_data_t{ptr , ticker_buffer, 0 , 0 , id , 0}; 
+			new (data) local_leader_cons_data_t{ptr , ticker_buffer, 0 , 0 , id , 0};
+			auto resever_ticket_ptr = reinterpret_cast<ReserveTicket*>(m_remote_leader_addr_[section]);
+			for(auto i {0uz} ; i < CPN ; i++){
+				resever_ticket_ptr[i].m_mask_ = std::to_underlying(WRK_STL_MODE::NO_WORK);
+			}
 		}else {
 			auto ticker_buffer = m_remote_leader_addr_[section]; 
 			new (data) local_cons_data_t{ptr , ticker_buffer , 0 ,0 , id };
@@ -462,63 +426,85 @@ int zc_ring<T, P , C ,SZ ,  BI , BS , CS , CPN>::init_queue(zc_tstruct* data){
 	}
 }
 
-// BUGGY m,ight have the local not being added 
-template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS> 
+
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
-int  zc_ring<T, P , C ,SZ , BI , BS , CS>::get_prod_write_buffer(T** data , local_prod_data_t* local_data ,size_t sz ){
-	/* cnhage writer m_local number */ 
-	/* Resturcture this array udue to high number of if else state,ents*/
-	/* check for nullptr */
+int  zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_prod_write_buffer(T** data , local_prod_data_t* local_data ,size_t sz ){
 	if(!data && !local_data){
 		return -1 ; /* ERROR */
 	}
 	constexpr size_t alignmentOfT = alignof(T) < 64 ? alignof(T) : 64 ;
-	constexpr size_t payload_sz_alignment = ((sizeof(std::uint32_t) * 2 ) <= alignmentOfT) ? (sizeof(std::uint32_t)* 2 )  : alignmentOfT;
+	constexpr size_t payload_sz_alignment = (alignmentOfT <=(sizeof(std::uint64_t)  ) ) ? (sizeof(std::uint64_t) )  : alignmentOfT;
 	std::size_t tmp1 = (payload_sz_alignment + (sizeof(T) * sz)) & ~(BS -1) ; 
-	std::size_t pyld_aligned_BS_cnt = tmp1 / BS ; 
+	std::size_t BS_cnt = tmp1 / BS ; 
+
 	auto ptr_buf = local_data->m_addr_ ;
-	auto id = extract_local_id(local_data->m_local_id_and_work_mode_);
-	std::uint16_t no_buf_space_left /* amount of buffer space left in local*/ = extract_localno_from_addr(ptr_buf);
-	/* this should not junk instruction cache and should e a fucntion that is not inline*/ 
-	if(no_buf_space_left == 0 ){
-		*data = reinterpret_cast<T*>(nullptr);
-		if(m_queue_[id].full()){ /*work needded here */
-			return -1 ; /* no wrok stealin this is a producer */
-		}
-		auto new_inc = (sz & (BS-1)) ? (sz + BS) & (~(BS-1)) : sz ;
-		new_inc = new_inc / BS ;
-		auto inc = (new_inc < BI)  ? BI : new_inc  ;
-		std::uint64_t cons_val = m_queue_[id].tail_consumer.load(std::memory_order_acquire);
-		auto curr_pos =local_data->m_local_curr_write_ ; 
-		if((local_data->m_local_curr_write_  + inc ) > m_prod_size_){
-			//add stuff to the buffer and ship it out 
-			return 0 ; // return size of stuff ; // set errno flags for watage
-		}	
-		m_queue_[id].head_producer.fetch_add(inc,std::memory_order_acquire );
-		// not finshed 
-			
-	}else if (no_buf_space_left <= pyld_aligned_BS_cnt ){
-		// increment local read left 
+start:
+	auto buf_space_left = static_cast<std::uint64_t>(local_data->m_local_write_left_);
+	auto pos_ = (static_cast<size_t>(local_data->m_local_curr_write_) )   * BS;
+	if(buf_space_left == 0 )/* unlikely*/{
+		get_free_space_global(local_data); /* a nono linline functions to take from global space and fill in local elements */	
+		goto start;
+
+	}else if (buf_space_left <= BS_cnt ){
+		// increment local read left we should take this out of inlitn 
+		
+		auto py_ptr = reinterpret_cast<Payload<T>*>(reinterpret_cast<unsigned char*>(ptr_buf) + pos_ );
+		py_ptr->m_sz_ = buf_space_left;
+		*data = reinterpret_cast<T*>(reinterpret_cast<unsigned char*>(py_ptr)+ payload_sz_alignment);
 		local_data->m_local_write_left_ = 0;
-		auto ptr = reinterpret_cast<unsigned char*>(ptr_buf) + (BS * local_data->m_local_curr_write_);
-		reinterpret_cast<Payload<T>*>(ptr)->m_sz_ = no_buf_space_left;
-		*data = reinterpret_cast<T*>(ptr+ payload_sz_alignment);
-		return no_buf_space_left / sizeof(T) ; 
+		local_data->m_local_curr_write_ += buf_space_left ;
+		return ((buf_space_left * BS ) - payload_sz_alignment)  / sizeof(T) ;
 	}
 
-	local_data->m_local_write_left_ =  static_cast<std::uint32_t>(no_buf_space_left- pyld_aligned_BS_cnt) ;
-	auto ptr = reinterpret_cast<unsigned char*>(ptr_buf) + (BS * local_data->m_local_curr_write_);
-	reinterpret_cast<Payload<T>*>(ptr)->m_sz_ = static_cast<std::uint32_t>(pyld_aligned_BS_cnt) ; 
-	*data = reinterpret_cast<T*>(ptr + payload_sz_alignment);	
-	return pyld_aligned_BS_cnt / sizeof(T);	
+	local_data->m_local_write_left_ = static_cast<std::uint32_t>(buf_space_left - BS_cnt); 
+	auto py_ptr = reinterpret_cast<Payload<T>*>(reinterpret_cast<unsigned char*>(ptr_buf) + pos_ );
+	*data = reinterpret_cast<T*>(reinterpret_cast<unsigned char*>(py_ptr) + payload_sz_alignment);	
+	py_ptr->m_sz_ = static_cast<std::uint32_t>(BS_cnt) ; 
+	local_data->m_local_curr_write_ += BS_cnt ;
+	return ((BS_cnt * BS ) - payload_sz_alignment)  / sizeof(T) ;
 
 
 }
 
-// Use proper alignement on your values 
-template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS> 
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
-int   zc_ring<T, P , C ,SZ , BI , BS , CS>::push_bulk(void* addr , size_t sz ){
+__attribute__((noinline)) int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_free_space_global(local_prod_data_t* local_data){
+	auto id = local_data->m_local_id_ ;	
+	auto prod_head =m_queue_[id].head_producer.load(std::memory_order_acquire);
+	auto prod_mask =extarct_xor_lane(prod_head);
+	prod_head = extract_position(prod_head);
+	
+	auto cons_tail = m_queue_.tail_consumer.load(std::memory_order_acquire);
+	auto cons_mask = extarct_xor_lane(cons_tail);
+	cons_tail = extract_position(cons_tail);
+	if((prod_head == cons_tail) && (prod_mask != cons_mask) ){
+		return ZC_ERR_FULL ;
+	}
+	auto v1 = prod_head + BI ;
+	auto total_bth_cnt = BI ;
+	auto new_prod_head = v1 & (m_prod_size_-1) ; 
+	auto check_if_overflow = v1 & (~(m_prod_size_-1));/* This checks for overflow */
+	if(check_if_overflow){
+		prod_mask = set_xor_lane(prod_mask);
+		if(new_prod_head > cons_tail){
+			new_prod_head = cons_tail ;
+			total_bth_cnt = (m_prod_size_ - prod_head) + (new_prod_head ); 
+		}
+
+	}
+		
+	local_data->m_local_write_left_ =  static_cast<std::uint32_t>(total_bth_cnt) ; 
+	local_data->m_local_curr_write_ =prod_head ;
+	new_prod_head = insert_xor_lane(new_prod_head, prod_mask);
+	m_queue_[id].head_producer.store(new_prod_head , std::memory_order_release);
+	return total_bth_cnt;	
+	
+}
+// Use proper alignement on your values 
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN > 
+requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+int   zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::push_bulk(void* addr , size_t sz ){
 	if(!addr){return -1; /* ERROR */}
 	constexpr size_t alignmentOfT = alignof(T) < 64 ? alignof(T) : 64 ;
 	constexpr size_t payload_sz_alignment = ((sizeof(std::uint32_t) * 2 ) <= alignmentOfT) ? (sizeof(std::uint32_t)* 2 )  : alignmentOfT;
@@ -526,7 +512,7 @@ int   zc_ring<T, P , C ,SZ , BI , BS , CS>::push_bulk(void* addr , size_t sz ){
 }
 
 
-template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS> 
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t > 
 requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
 int zc_ring<T, P , C ,SZ , BI , BS , CS>::pop_get_buffer( local_cons_data_t* local_data, const T** buf){
 	if(!buf && !local_data){
