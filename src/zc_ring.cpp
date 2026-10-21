@@ -241,7 +241,7 @@ struct zc_ring{
 
 		/* For consumers to take work from others */
 		int work_steal(size_t no_of_hungry_consumer , ReserveTicket* ptr) noexcept;
-
+		void request_steal_from_leader() noexcept ;
 		int get_free_space_global(local_prod_data_t* local_data);	
 		int get_written_space_global(local_cons_data_t* local_data);
 		void  leader_check_and_allocation(local_leader_cons_data_t* leader) noexcept;
@@ -542,10 +542,9 @@ int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::pop_get_buffer( local_cons_data_
 	if(cpy_glob_prod  == cns_pos ){
 		/* function that flushes and takes more sapce */
 		auto ret = get_written_space_global(local_data);
-		if(ret <= 0 ){
+		if(ret <= -1 ){
 			//ret = work_steal(local_data);
-			// request_steal_from_leader();
-			return ret; /* could be -1 if no stealing available or size of stolen byte */
+			 request_steal_from_leader();	
 		}
 
 	}
@@ -581,7 +580,7 @@ __attribute__((noinline)) void  zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::lead
 	for(auto i {0uz} ; i < CPN ; i++){
 		std::uint8_t mask =referalTicketptr[i].m_mask_.load(std::memory_order_acquire);
 		if(mask == std::to_underlying(WRK_STL_MODE::HUNGRY)){
-			count += 1; 
+			 count |= (1ULL << i); 
 		} 
 	}
 	if(count == 0 ){return ;}
@@ -589,8 +588,12 @@ __attribute__((noinline)) void  zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::lead
 	/* work steal will handle puting all the neccesary elements in the reserve_address*/
 	work_steal(count,referalTicketptr);
 	return ;	
-}
-template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS> 
+} 
+
+
+
+
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
 requires zc_ring_requirements<SZ,T , CPN >
 int zc_ring<T, P , C ,SZ , BI , BS , CS>::pop_bulk( size_t sz ){
 
