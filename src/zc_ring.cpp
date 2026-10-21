@@ -13,10 +13,8 @@ copies of the Software, and to permit persons to whom the Software is
 furnished to do so, subject to the following conditions:
  */
 
-#include <concepts>
 #include <cstddef>
 #include <sched.h>
-#include <stdatomic.h>
 #include <unistd.h>
 #include <linux/mman.h>
 #include <atomic>
