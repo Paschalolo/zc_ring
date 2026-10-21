@@ -1,0 +1,2 @@
+
+do an addition of array of elents or a bunch of cmplex math and uses inline or custom written assembly ot parse it and queue to share this data 
