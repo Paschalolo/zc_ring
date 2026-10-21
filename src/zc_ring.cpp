@@ -81,7 +81,8 @@ struct __attribute__((aligned(64))) local_leader_cons_data_t{
 	std::uint32_t m_local_curr_read_;
 	std::uint32_t m_local_prod_cnt_;
 	std::uint16_t m_local_id_ ;/* contains localid and the work mode */
-	std::uint16_t m_leader_check_cntdwn_;
+	std::uint8_t m_mask ; /* mask to store stae of bits */
+	std::uint16_t m_leader_check_cntdwn_; /* store when to do a sweep */
 };
 struct __attribute__(( aligned(64))) local_cons_data_t{
 	void* m_addr_ ; 
@@ -89,6 +90,7 @@ struct __attribute__(( aligned(64))) local_cons_data_t{
 	std::uint32_t m_local_curr_read_;
 	std::uint32_t m_local_prod_cnt_;
 	std::uint16_t m_local_id_ ;/* contains localid and the work mode */
+	std::uint8_t m_mask ;  /* mask to store stae of bits */
 };
 
 
@@ -213,7 +215,7 @@ struct zc_ring{
 		int pop_get_buffer(local_cons_data_t* local_data ,const T** buf);
 		
 		/* This frees up the space in the buffer for write to begin*/
-		int pop_bulk(size_t sz );
+		int pop_bulk(size_t sz ) noexcept;
 
 		__attribute__((always_inline)) inline  int pop(){
 			return pop_bulk(1);
@@ -240,8 +242,8 @@ struct zc_ring{
 	
 
 		/* For consumers to take work from others */
-		int work_steal(size_t no_of_hungry_consumer , ReserveTicket* ptr) noexcept;
-		void request_steal_from_leader() noexcept ;
+		int work_steal(size_t no_of_hungry_consumer , local_leader_cons_data_t*,  ReserveTicket* ptr) noexcept;
+		void request_steal_from_leader(local_cons_data_t* local_data) noexcept ;
 		int get_free_space_global(local_prod_data_t* local_data);	
 		int get_written_space_global(local_cons_data_t* local_data);
 		void  leader_check_and_allocation(local_leader_cons_data_t* leader) noexcept;
@@ -400,8 +402,28 @@ zc_ring<T, P , C ,SZ , BI ,  BS , CS , CPN>::~zc_ring(){
 
 template <typename T, size_t P, size_t C, size_t SZ , size_t BI  , size_t BS , size_t CS , size_t CPN>  
 requires zc_ring_requirements<SZ,T , CPN >
-int zc_ring<T, P, C , SZ ,  BI , BS , CS , CPN >::work_steal(size_t count  , ReserveTicket* reserve_addr) noexcept {
+int zc_ring<T, P, C , SZ ,  BI , BS , CS , CPN >::work_steal(size_t d_count  ,local_leader_cons_data_t* leader , ReserveTicket* reserve_addr) noexcept {
 	if(!reserve_addr) return -1;
+
+	size_t count = 0 ; 
+	for(auto i{0uz} ; i < 64 ; i++){
+		count += ((d_count >> i ) & 0x01);
+	}
+	for(auto i{0uz} ; i < P ; i++){
+		
+		auto prod_head =m_queue_[i].head_producer.load(std::memory_order_acquire);
+		auto prod_mask =extarct_xor_lane(prod_head);
+		prod_head = extract_position(prod_head);
+	
+		auto cons_tail = m_queue_.tail_consumer.load(std::memory_order_acquire);
+		auto cons_mask = extarct_xor_lane(cons_tail);
+		cons_tail = extract_position(cons_tail);
+
+		if((prod_head == cons_tail) && (prod_mask == cons_mask) ){
+			continue ;
+		}
+// remmember push and pop deos coleasing of hadling taken back memory	
+	}
 	return 0; /* Meaning error for no free lunch to steal */
 }
 
@@ -425,14 +447,14 @@ int zc_ring<T, P , C ,SZ ,  BI , BS , CS , CPN>::init_queue(zc_tstruct* data){
 		if(!(id & static_cast<std::uint16_t>(CPN -1))){ /* if it is a multiple then they are leaders */
 			auto ticker_buffer = m_remote_leader_addr_[section]; 
 			ticker_buffer = designate_leadarship(ticker_buffer); 
-			new (data) local_leader_cons_data_t{ptr , ticker_buffer, 0 , 0 , id , 0};
+			new (data) local_leader_cons_data_t{ptr , ticker_buffer, 0 , 0 , id , 0 , 0};
 			auto resever_ticket_ptr = reinterpret_cast<ReserveTicket*>(m_remote_leader_addr_[section]);
 			for(auto i {0uz} ; i < CPN ; i++){
 				resever_ticket_ptr[i].m_mask_ = std::to_underlying(WRK_STL_MODE::NO_WORK);
 			}
 		}else {
 			auto ticker_buffer = m_remote_leader_addr_[section]; 
-			new (data) local_cons_data_t{ptr , ticker_buffer , 0 ,0 , id };
+			new (data) local_cons_data_t{ptr , ticker_buffer , 0 ,0 , id , 0 };
 			return id ;
 	}
 	}else {
@@ -457,7 +479,8 @@ start:
 	auto buf_space_left = static_cast<std::uint64_t>(local_data->m_local_write_left_);
 	auto pos_ = (static_cast<size_t>(local_data->m_local_curr_write_) )   * BS;
 	if(buf_space_left == 0 )/* unlikely*/{
-		get_free_space_global(local_data); /* a nono linline functions to take from global space and fill in local elements */	
+		int ret =get_free_space_global(local_data); /* a nono linline functions to take from global space and fill in local elements */
+		if(ret <= 0) {return ret ;}
 		goto start;
 
 	}else if (buf_space_left <= BS_cnt ){
@@ -493,6 +516,7 @@ __attribute__((noinline)) int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_fr
 	auto cons_mask = extarct_xor_lane(cons_tail);
 	cons_tail = extract_position(cons_tail);
 	if((prod_head == cons_tail) && (prod_mask != cons_mask) ){
+
 		return ZC_ERR_FULL ;
 	}
 	auto v1 = prod_head + BI ;
@@ -512,7 +536,7 @@ __attribute__((noinline)) int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_fr
 	local_data->m_local_curr_write_ =prod_head ;
 	new_prod_head = insert_xor_lane(new_prod_head, prod_mask);
 	m_queue_[id].head_producer.store(new_prod_head , std::memory_order_release);
-	return total_bth_cnt;	
+	return static_cast<std::int32_t>(total_bth_cnt);	
 	
 }
 // Use proper alignement on your values 
@@ -523,6 +547,8 @@ int   zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::push_bulk(void* addr , size_t 
 	constexpr size_t alignmentOfT = alignof(T) < 64 ? alignof(T) : 64 ;
 	constexpr size_t payload_sz_alignment = ((sizeof(std::uint32_t) * 2 ) <= alignmentOfT) ? (sizeof(std::uint32_t)* 2 )  : alignmentOfT;
 	*reinterpret_cast<Payload<T>*>(reinterpret_cast<unsigned char*>(addr) - payload_sz_alignment )->m_actual_data_sz = sz;
+
+	/* handle for whenn its remote */
 }
 
 
@@ -542,15 +568,19 @@ int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::pop_get_buffer( local_cons_data_
 	if(cpy_glob_prod  == cns_pos ){
 		/* function that flushes and takes more sapce */
 		auto ret = get_written_space_global(local_data);
-		if(ret <= -1 ){
-			//ret = work_steal(local_data);
-			 request_steal_from_leader();	
-		}
+		return  ret ;
 
 	}
-	auto ptr = reinterpret_cast<unsigned char*>(local_data->m_addr_) + (local_data->m_local_curr_read_ * BS);
+	auto ptr = reinterpret_cast<unsigned char*>(local_data->m_addr_) + (cns_pos * BS);
 	auto payload_BS_cnt= *reinterpret_cast<Payload<T>*>(ptr)->m_sz_;
-	local_data->m_local_curr_read_ =( local_data->m_local_curr_read_ +  payload_BS_cnt) & (m_prod_size_-1);
+	auto v1 = static_cast<std::uint64_t>(cns_pos) + payload_BS_cnt; 
+	auto new_curr = v1 & (m_prod_size_-1) ; 
+	auto check_if_overflow = v1 & (~(m_prod_size_-1));/* This checks for overflow */
+
+	local_data->m_local_curr_read_ = new_curr;
+	if(check_if_overflow){
+		local_data->m_mask = set_xor_lane(local_data->m_mask);
+	}
 	auto sz = *reinterpret_cast<Payload<T>*>(ptr)->m_actual_data_sz ;
 	if(sz == 0 ) {
 		*buf = nullptr ;
@@ -568,7 +598,37 @@ int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::pop_get_buffer( local_cons_data_
 
 template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
 requires zc_ring_requirements<SZ,T , CPN >
+ void zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::request_steal_from_leader(local_cons_data_t* local_data) noexcept{
+	auto reserve_addr = extarct_address<ReserveTicket>(local_data->m_remote_addr_and_if_leader_);
+	auto id =local_data->m_local_id_ ;
+	reserve_addr[id].m_mask_= std::to_underlying(WRK_STL_MODE::HUNGRY);
+}
+
+
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
+requires zc_ring_requirements<SZ,T , CPN >
 __attribute__((noinline)) int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_written_space_global(local_cons_data_t* local_data){
+		
+	auto id = local_data->m_local_id_ ;	
+	auto prod_head =m_queue_[id].head_producer.load(std::memory_order_acquire);
+	auto prod_mask =extarct_xor_lane(prod_head);
+	prod_head = extract_position(prod_head);
+
+	auto cons_tail =  static_cast<std::uint64_t>(local_data->m_local_curr_read_);
+	auto cons_mask  = local_data->m_mask ;
+	// auto cons_mask = extarct_xor_lane(cons_tail);
+
+
+	if((prod_head == cons_tail) && (prod_mask == cons_mask) ){
+		request_steal_from_leader(local_data);
+		return ZC_ERR_EMPTY ;
+	}
+	
+	local_data->m_local_curr_read_ = static_cast<std::uint32_t>(cons_tail);
+	local_data->m_local_prod_cnt_ = prod_head;
+	cons_tail = insert_xor_lane(cons_tail, cons_mask);
+	m_queue_[id].tail_consumer.store(cons_tail , std::memory_order_release);
+	return 0;
 
 }
 
@@ -595,8 +655,8 @@ __attribute__((noinline)) void  zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::lead
 
 template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
 requires zc_ring_requirements<SZ,T , CPN >
-int zc_ring<T, P , C ,SZ , BI , BS , CS>::pop_bulk( size_t sz ){
-
+int zc_ring<T, P , C ,SZ , BI , BS , CS ,CPN>::pop_bulk( size_t sz ) noexcept{
+ 	/* idea run a check at a certain count to flush buffr if not already flushed*/
 	/* idea for pop hold onto the real atomic take a cache set and only change when my local is zero we might get into starvation but is less compilicated than hammering the atomic everysingle time or use an atomic to hammer on write   */
 	return sz ;
 }
