@@ -61,6 +61,7 @@ enum class WRK_STL_MODE : std::uint8_t{
 	
 	 NO_WORK= 0x00 , 
 	 WORK_AVAILABLE = 0x01 ,
+	 HUNGRY = 0x02
 };
 /* struct definitions */
 struct __attribute__((aligned(64))) local_prod_data_t{
@@ -78,7 +79,7 @@ struct __attribute__((aligned(64))) local_leader_cons_data_t{
 	void* m_addr_ ; 
 	void* m_remote_addr_and_if_leader_; /* This contains the TicketReferal Address of your leader group and if caller is a leader */
 	std::uint32_t m_local_curr_read_;
-	std::uint32_t m_local_read_left_;
+	std::uint32_t m_local_prod_cnt_;
 	std::uint16_t m_local_id_ ;/* contains localid and the work mode */
 	std::uint16_t m_leader_check_cntdwn_;
 };
@@ -86,12 +87,18 @@ struct __attribute__(( aligned(64))) local_cons_data_t{
 	void* m_addr_ ; 
 	void* m_remote_addr_and_if_leader_; /* This contains the TicketReferal Address and if the caller is a leader */
 	std::uint32_t m_local_curr_read_;
-	std::uint32_t m_local_read_left_;
+	std::uint32_t m_local_prod_cnt_;
 	std::uint16_t m_local_id_ ;/* contains localid and the work mode */
 };
 
 
+struct __attribute__((aligned(128)))ReserveTicket{
+	void* m_addr_; /* Address of work stealing from a producer queue */
+	std::uint32_t m_position_;
+	std::atomic<std::uint8_t> m_mask_; /* mask contains if NO_WORK , WORK_AVAILABLE , FINSHED_STEALING*/
+};
 
+static_assert(sizeof(ReserveTicket) == 128,"Sizeof Reserver Ticket is not 128" );
 static_assert(sizeof(local_cons_data_t) == 64, "Sizeof local_cons_data_t is not 64" );
 static_assert(sizeof(local_prod_data_t) == 64, "Sizeof local_prod_data_t is not 64" );
 static_assert(sizeof(local_leader_cons_data_t) <= 128, "Sizeof local_leader_cons_data_t is greater than 128" );
@@ -151,19 +158,27 @@ concept is_multiple_of_8 = S % 8 == 0 ;
 template <size_t S> 
 concept is_properly_aligned = ((S % 2) == 0 )  && ((S% 4) == 0 ) && (S % 8 ==  0) ;
 
+template <size_t CPN > 
+concept Check_CPN = CPN < 64 ;
+
+
+template <size_t SZ , typename T , size_t CPN >
+concept zc_ring_requirements = is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && 
+				std::is_trivially_destructible_v<T>  &&  Check_CPN<CPN>; 
 /* ZC_RING 
  * This Ring must be passed objects that are trivillay destructible passing in complex objects that handles say allocation etc or others will kill throughput by causing a non vectorizable loop to iterate thorough functions before they are used 
  * Hence if non trivial objects are used make sure you destroy the induvidual values before it is popped 
  * The queue will not be responsible for this for latency reasons 
  * i.e could handle it in destroctor  or the loop used to process your pop_bulk() 
  * */
+
 template <typename T , size_t P /*PRODUCER*/, size_t C /* CONSUMER*/ , size_t SZ /*SIZE OF BUFFER */ ,
 	  size_t BI = 8 /* batch increment i.e BATCH_SIZE * BI is how much a producer will produce or consume */ ,
 	  size_t BS = 64 /*BATCH_SIZE*/,
 	  size_t CS = 64 /* Cache line size*/,
-	  size_t CPN = 8 /* amount of croes on a numa node*/
+	  size_t CPN = 8 /* amount of croes on a numa node* NOTE : MAX ON CPN IS 64*/
 	  >
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+requires zc_ring_requirements<SZ,T , CPN >
 struct zc_ring{
 	public : 
 		constexpr static  size_t LEADER_COUNT {rounded_alignement<CPN>(C) / CPN};
@@ -225,9 +240,11 @@ struct zc_ring{
 	
 
 		/* For consumers to take work from others */
-		int work_steal(local_cons_data_t* lcaol_data ) noexcept;
+		int work_steal(size_t no_of_hungry_consumer , ReserveTicket* ptr) noexcept;
 
 		int get_free_space_global(local_prod_data_t* local_data);	
+		int get_written_space_global(local_cons_data_t* local_data);
+		void  leader_check_and_allocation(local_leader_cons_data_t* leader) noexcept;
 };
 
 template <typename T >
@@ -238,14 +255,6 @@ struct alignas(64) Payload{
 	
 };
 
-
-struct __attribute__((aligned(128)))ReserveTicket{
-	void* m_addr_; /* Address of work stealing from a producer queue */
-	std::uint32_t m_section_;
-	std::atomic<std::uint8_t> m_mask_; /* mask contains if NO_WORK , WORK_AVAILABLE , FINSHED_STEALING*/
-};
-
-static_assert(sizeof(ReserveTicket) == 128,"Sizeof Reserver Ticket is not 128" );
 
 
 // FUNCTIONS AND HELPERS
@@ -284,6 +293,11 @@ static inline __attribute__((always_inline)) std::uint8_t extract_if_leader(void
 	return static_cast<uint8_t>(reinterpret_cast<std::uint64_t>(addr) >> 56ULL) & 0x80 ;
 }
 
+template<typename T> 
+static inline __attribute__((always_inline)) T* extarct_address(void* addr){
+	return  reinterpret_cast<T*>((reinterpret_cast<std::uint64_t>(addr) & MASK_48bits));
+}
+
 static inline __attribute__((always_inline)) void* designate_leadarship(void* addr ){
 	return reinterpret_cast<void*>(reinterpret_cast<std::uint64_t>(addr) | 0x8000000000000000ULL);
 }
@@ -313,7 +327,7 @@ static inline __attribute__((always_inline)) std::uint8_t extarct_xor_lane(std::
 
 
 template <typename T, size_t P, size_t C, size_t SZ , size_t BI  , size_t BS , size_t CS , size_t CPN>  
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+requires zc_ring_requirements<SZ,T , CPN >
 zc_ring<T, P, C , SZ ,  BI , BS , CS  , CPN>::zc_ring(){
 	/* Regualr allocation for arays in which producer are less than a page size */
 	if constexpr ((SZ/P) <= (1024ULL * 4)) {
@@ -370,8 +384,8 @@ zc_ring<T, P, C , SZ ,  BI , BS , CS  , CPN>::zc_ring(){
 
 }
 
-template <typename T, size_t P, size_t C, size_t SZ , size_t BI ,  size_t BS , size_t CS , size_t CPN>                                               
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+template <typename T, size_t P, size_t C, size_t SZ , size_t BI ,  size_t BS , size_t CS , size_t CPN> 
+requires zc_ring_requirements<SZ,T , CPN >
 zc_ring<T, P , C ,SZ , BI ,  BS , CS , CPN>::~zc_ring(){
 	// for now in shutdown 	to shutdown 
 	for(auto i {0uz} ; i < P ; i++){
@@ -385,15 +399,15 @@ zc_ring<T, P , C ,SZ , BI ,  BS , CS , CPN>::~zc_ring(){
 
 
 template <typename T, size_t P, size_t C, size_t SZ , size_t BI  , size_t BS , size_t CS , size_t CPN>  
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
-int zc_ring<T, P, C , SZ ,  BI , BS , CS , CPN >::work_steal(local_cons_data_t* local_consumer) noexcept {
-	if(!local_consumer) return -1;
+requires zc_ring_requirements<SZ,T , CPN >
+int zc_ring<T, P, C , SZ ,  BI , BS , CS , CPN >::work_steal(size_t count  , ReserveTicket* reserve_addr) noexcept {
+	if(!reserve_addr) return -1;
 	return 0; /* Meaning error for no free lunch to steal */
 }
 
 
 template <typename T, size_t P, size_t C, size_t SZ ,size_t BI ,  size_t BS , size_t CS , size_t CPN> 
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+requires zc_ring_requirements<SZ,T , CPN >
 template <ZC_TYPE A , typename zc_tstruct> 
 int zc_ring<T, P , C ,SZ ,  BI , BS , CS , CPN>::init_queue(zc_tstruct* data){
 	if(!data){
@@ -428,7 +442,7 @@ int zc_ring<T, P , C ,SZ ,  BI , BS , CS , CPN>::init_queue(zc_tstruct* data){
 
 
 template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+requires zc_ring_requirements<SZ,T , CPN >
 int  zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_prod_write_buffer(T** data , local_prod_data_t* local_data ,size_t sz ){
 	if(!data && !local_data){
 		return -1 ; /* ERROR */
@@ -466,9 +480,9 @@ start:
 
 
 }
-
+/* something missing here about ordering */
 template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+requires zc_ring_requirements<SZ,T , CPN >
 __attribute__((noinline)) int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_free_space_global(local_prod_data_t* local_data){
 	auto id = local_data->m_local_id_ ;	
 	auto prod_head =m_queue_[id].head_producer.load(std::memory_order_acquire);
@@ -503,7 +517,7 @@ __attribute__((noinline)) int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_fr
 }
 // Use proper alignement on your values 
 template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN > 
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+requires zc_ring_requirements<SZ,T , CPN >
 int   zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::push_bulk(void* addr , size_t sz ){
 	if(!addr){return -1; /* ERROR */}
 	constexpr size_t alignmentOfT = alignof(T) < 64 ? alignof(T) : 64 ;
@@ -512,9 +526,10 @@ int   zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::push_bulk(void* addr , size_t 
 }
 
 
-template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t > 
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
-int zc_ring<T, P , C ,SZ , BI , BS , CS>::pop_get_buffer( local_cons_data_t* local_data, const T** buf){
+
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
+requires zc_ring_requirements<SZ,T , CPN >
+int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::pop_get_buffer( local_cons_data_t* local_data, const T** buf){
 	if(!buf && !local_data){
 		return -1; /* ERROR */
 	}
@@ -522,20 +537,61 @@ int zc_ring<T, P , C ,SZ , BI , BS , CS>::pop_get_buffer( local_cons_data_t* loc
 	constexpr size_t alignmentOfT = alignof(T) < 64 ? alignof(T) : 64 ;
 	constexpr size_t payload_sz_alignment = ((sizeof(std::uint32_t) * 2 ) <= alignmentOfT) ? (sizeof(std::uint32_t)* 2 )  : alignmentOfT;
 
-	auto no_of_local_read_left = local_data->m_local_read_left_ ; 
-	
-	if(no_of_local_read_left == 0 ){
+	auto cpy_glob_prod = local_data->m_local_prod_cnt_ ; 
+	auto cns_pos = local_data->m_local_curr_read_ ;	
+	if(cpy_glob_prod  == cns_pos ){
 		/* function that flushes and takes more sapce */
+		auto ret = get_written_space_global(local_data);
+		if(ret <= 0 ){
+			//ret = work_steal(local_data);
+			// request_steal_from_leader();
+			return ret; /* could be -1 if no stealing available or size of stolen byte */
+		}
+
 	}
 	auto ptr = reinterpret_cast<unsigned char*>(local_data->m_addr_) + (local_data->m_local_curr_read_ * BS);
 	auto payload_BS_cnt= *reinterpret_cast<Payload<T>*>(ptr)->m_sz_;
-	local_data->m_local_curr_read_ =( local_data->m_local_curr_read_ +  payload_BS_cnt) & ~(m_prod_size_-1);
+	local_data->m_local_curr_read_ =( local_data->m_local_curr_read_ +  payload_BS_cnt) & (m_prod_size_-1);
 	auto sz = *reinterpret_cast<Payload<T>*>(ptr)->m_actual_data_sz ;
+	if(sz == 0 ) {
+		*buf = nullptr ;
+		return -2; /* chnage this to error of empty buffer */ 
+	}
 	*buf = reinterpret_cast<const T*>(ptr+ payload_sz_alignment);
+	auto leader = extract_if_leader(local_data->m_remote_addr_and_if_leader_);
+	// check to see if any work stealing requests
+	if(leader){ /* could add here a number count so as not to call leader on ever iteration*/
+		 leader_check_and_allocation(reinterpret_cast<local_leader_cons_data_t*>(local_data));	
+	}
 	return sz ;
 }
+
+
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
+requires zc_ring_requirements<SZ,T , CPN >
+__attribute__((noinline)) int zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::get_written_space_global(local_cons_data_t* local_data){
+
+}
+
+template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS , size_t CPN> 
+requires zc_ring_requirements<SZ,T , CPN >
+__attribute__((noinline)) void  zc_ring<T, P , C ,SZ , BI , BS , CS , CPN>::leader_check_and_allocation(local_leader_cons_data_t* leader) noexcept{
+	auto referalTicketptr =extarct_address<ReserveTicket>(leader->m_remote_addr_and_if_leader_);
+	size_t count {0};
+	for(auto i {0uz} ; i < CPN ; i++){
+		std::uint8_t mask =referalTicketptr[i].m_mask_.load(std::memory_order_acquire);
+		if(mask == std::to_underlying(WRK_STL_MODE::HUNGRY)){
+			count += 1; 
+		} 
+	}
+	if(count == 0 ){return ;}
+	
+	/* work steal will handle puting all the neccesary elements in the reserve_address*/
+	work_steal(count,referalTicketptr);
+	return ;	
+}
 template <typename T, size_t P, size_t C, size_t SZ ,size_t BI,  size_t BS , size_t CS> 
-requires is_multiple_of_8<SZ> && is_properly_aligned<alignof(T)> && std::is_trivially_destructible_v<T>
+requires zc_ring_requirements<SZ,T , CPN >
 int zc_ring<T, P , C ,SZ , BI , BS , CS>::pop_bulk( size_t sz ){
 
 	/* idea for pop hold onto the real atomic take a cache set and only change when my local is zero we might get into starvation but is less compilicated than hammering the atomic everysingle time or use an atomic to hammer on write   */
