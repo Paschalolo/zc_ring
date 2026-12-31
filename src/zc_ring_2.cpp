@@ -13,6 +13,7 @@
 #include <new>
 
 constexpr size_t HD_INFRENCE2 = std::hardware_destructive_interference_size * 2 ;
+
 /* struct defintions */ 
 struct __attribute__((aligned(HD_INFRENCE2))) mpmc_queue{
 	alignas(HD_INFRENCE2) std::atomic<std::uint64_t> m_producer_idx ;
@@ -30,7 +31,18 @@ struct __attribute__((aligned(HD_INFRENCE2))) overflow_mpmc_queue{
 	std::atomic<std::uint64_t> m_consumer_commit_idx; 
 };
 
-template <size_t PROD /* No. of producers*/ , size_t CONS /* No. of consumers */>
+enum zc_ring_mapping : int {
+	ZCRING_MAP_DEFAULT , 
+	ZCRING_MAP_HUGE2MB ,
+	ZCRING_MAP_HUGE1GB ,
+};
+
+template <size_t PROD > 
+concept zc_ring_checks = (PROD < 64 );
+
+template <size_t PROD /* No. of producers*/ , size_t CONS /* No. of consumers */ , int ZCRING_MAP = ZCRING_MAP_DEFAULT ,  
+	 size_t QUEUE_SZ = 8192ULL >
+	 requires zc_ring_checks<PROD>
 struct __attribute__((aligned(HD_INFRENCE2))) zc_ring {
 	/* We have currently mask count of producers up to 63 threads with extra queue for overflow 
 	 * NOTE : the consumers can scale up to massive counts */
@@ -84,6 +96,18 @@ struct alignas(std::hardware_destructive_interference_size) Payload{
 
 };
 
+
+/* Functions Definitions*/
+
+template <size_t PROD , size_t CONS , int ZCRING_MAP  , size_t QUEUE_SZ >
+requires zc_ring_checks<PROD>
+zc_ring<PROD , CONS , ZCRING_MAP, QUEUE_SZ>::zc_ring(){
+	m_mask_available_producers_ = ((1ULL << PROD ) - 1ULL ) ;
+	for(auto i{1uz} ; i < PROD ; i++){
+		m_mpmc_queues_[i].m_producer_idxx = 0 ;
+	}
+
+}
 int main(){
 
 	return 0 ;
