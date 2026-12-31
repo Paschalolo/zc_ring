@@ -103,8 +103,15 @@ template <size_t PROD , size_t CONS , int ZCRING_MAP  , size_t QUEUE_SZ >
 requires zc_ring_checks<PROD>
 zc_ring<PROD , CONS , ZCRING_MAP, QUEUE_SZ>::zc_ring(){
 	m_mask_available_producers_ = ((1ULL << PROD ) - 1ULL ) ;
+	overflow_mpmc_queue = reinterpret_cast&(m_mpmc_queues_[0]);
+	m_mpmc_queues_[0].m_producer_idx = 0 ;
+	m_mpmc_queues_[0].m_consumer_idx  = 0 ;
+	m_mpmc_queues_[0].m_consumer_commit_idx = 0 ;
+	m_mpmc_queues_[0].m_consumer_commit_idx = 0 ;
 	for(auto i{1uz} ; i < PROD ; i++){
-		m_mpmc_queues_[i].m_producer_idxx = 0 ;
+		m_mpmc_queues_[i].m_producer_idx = 0 ;
+		m_mpmc_queues_[i].m_consumer_idx  = 0 ;
+		m_mpmc_queues_[i].m_consumer_commit_idx = 0 ;
 	}
 
 }
